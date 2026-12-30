@@ -1,0 +1,113 @@
+name: Build Botanical Moments
+run-name: Botanical Moments b${{ github.run_number }}
+
+on:
+  push:
+    paths:
+      - '**.zip'
+      - '**.ZIP'
+      - '**.Zip'
+      - 'src/**'
+      - '*.gradle'
+      - 'gradle.properties'
+      - '.github/workflows/**'
+  workflow_dispatch:
+
+# Renamed group breaks free from any corrupted backend queue lock
+concurrency:
+  group: botanical-build-v2-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Explicit image label bypasses the ubuntu-latest routing deadlock
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository metadata
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Unpack newest zip & stamp version
+        shell: bash
+        run: |
+          set -euo pipefail
+          newest=""
+          best=-1
+
+          while IFS= read -r -d '' z; do
+            t=$(git log -1 --format=%ct -- "$z" || echo 0)
+            t=${t:-0}
+            if (( t > best )) || { (( t == best )) && [[ "$z" > "$newest" ]]; }; then
+              best=$t
+              newest=$z
+            fi
+          done < <(git ls-files -z -- ':(icase)*.zip')
+
+          if [[ -z "$newest" ]]; then
+            echo "No zip found. Building from repository root."
+            src="."
+          else
+            echo "Using zip: $newest"
+            mkdir -p "$RUNNER_TEMP/src"
+            unzip -q -o "$newest" -d "$RUNNER_TEMP/src"
+            gradle_file=$(find "$RUNNER_TEMP/src" -name "build.gradle" -not -path '*/__MACOSX/*' | awk '{print length, $0}' | sort -n | head -n 1 | cut -d' ' -f2-)
+            if [[ -z "$gradle_file" ]]; then
+              echo "::error::No build.gradle found inside $newest"
+              exit 1
+            fi
+            src=$(dirname "$gradle_file")
+          fi
+
+          test -f "$src/build.gradle"
+          VERSION="1.20.1-b$(printf '%04d' "$GITHUB_RUN_NUMBER")"
+
+          sed -i -E "s/^([[:space:]]*version[[:space:]]*=).*/\1 '${VERSION}'/" "$src/build.gradle"
+          if [[ -f "$src/gradle.properties" ]]; then
+            sed -i -E "s/^([[:space:]]*mod_version[[:space:]]*=).*/\1${VERSION}/" "$src/gradle.properties"
+            sed -i -E "s/^([[:space:]]*version[[:space:]]*=).*/\1${VERSION}/" "$src/gradle.properties"
+          fi
+
+          echo "SRC=$src" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Set up Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle & Forge cache
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: 8.1.1
+
+      - name: Build Mod JAR
+        working-directory: ${{ env.SRC }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "./gradlew" ]]; then
+            chmod +x ./gradlew
+            ./gradlew build --build-cache --parallel --no-daemon --stacktrace
+          else
+            gradle build --build-cache --parallel --no-daemon --stacktrace
+          fi
+
+      - name: Upload Mod JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mikexxx-Botanical-Moments-${{ env.VERSION }}
+          path: |
+            ${{ env.SRC }}/build/libs/*-${{ env.VERSION }}.jar
+            !${{ env.SRC }}/build/libs/*-sources.jar
+            !${{ env.SRC }}/build/libs/*-dev.jar
+            !${{ env.SRC }}/build/libs/*-slim.jar
+          if-no-files-found: error
+          compression-level: 0
